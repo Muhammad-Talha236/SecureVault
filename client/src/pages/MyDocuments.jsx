@@ -27,8 +27,12 @@ import {
   FileCheck2,
   Share2,
   Users,
+  FileUp,
+  Eye,
 } from "lucide-react";
 import UploadModal from "../components/UploadModal.jsx";
+import UpdateDocumentModal from "../components/UpdateDocumentModal.jsx";
+import PreviewModal from "../components/PreviewModal.jsx";
 import ShareModal from "../components/ShareModal.jsx";
 import CollaboratorsList from "../components/CollaboratorsList.jsx";
 import { secureFetch } from "../utils/api.js";
@@ -133,6 +137,8 @@ export default function MyDocuments() {
 
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [shareTarget, setShareTarget] = useState(null);
+  const [previewTarget, setPreviewTarget] = useState(null);
+  const [updateTarget, setUpdateTarget] = useState(null);
   const [collaboratorsTarget, setCollaboratorsTarget] = useState(null);
   const [downloadingId, setDownloadingId] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -307,11 +313,32 @@ export default function MyDocuments() {
           setTimeout(() => setSuccessMsg(""), 4500);
         }}
       />
+      {previewTarget && (
+        <PreviewModal
+          documentItem={previewTarget}
+          canDownload
+          canUpdate
+          onDownload={handleDownload}
+          onOpenUpdate={setUpdateTarget}
+          onClose={() => setPreviewTarget(null)}
+        />
+      )}
       {shareTarget && (
         <ShareModal
           documentItem={shareTarget}
           onClose={() => setShareTarget(null)}
           onShared={() => setSuccessMsg(`"${shareTarget.originalName}" was shared successfully.`)}
+        />
+      )}
+      {updateTarget && (
+        <UpdateDocumentModal
+          documentItem={updateTarget}
+          onClose={() => setUpdateTarget(null)}
+          onUpdateSuccess={(updatedDoc) => {
+            fetchDocuments();
+            setSuccessMsg(`"${updatedDoc?.originalName || updateTarget.originalName}" was replaced and re-encrypted.`);
+            setTimeout(() => setSuccessMsg(""), 4500);
+          }}
         />
       )}
       {collaboratorsTarget && (
@@ -620,11 +647,35 @@ export default function MyDocuments() {
                                     type="button"
                                     role="menuitem"
                                     className="dropdown-item"
+                                    onClick={() => {
+                                      setOpenMenuId(null);
+                                      setPreviewTarget(doc);
+                                    }}
+                                  >
+                                    <Eye size={15} />
+                                    <span>Read / Preview</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="dropdown-item"
                                     onClick={() => handleDownload(doc)}
                                     disabled={downloadingId !== null || isDeleting}
                                   >
                                     <Download size={15} />
                                     <span>Download &amp; Decrypt</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="dropdown-item"
+                                    onClick={() => {
+                                      setOpenMenuId(null);
+                                      setUpdateTarget(doc);
+                                    }}
+                                  >
+                                    <FileUp size={15} />
+                                    <span>Update / Replace</span>
                                   </button>
                                   <button
                                     type="button"
@@ -719,11 +770,35 @@ export default function MyDocuments() {
                               type="button"
                               role="menuitem"
                               className="dropdown-item"
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                setPreviewTarget(doc);
+                              }}
+                            >
+                              <Eye size={15} />
+                              <span>Read / Preview</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="dropdown-item"
                               onClick={() => handleDownload(doc)}
                               disabled={downloadingId !== null || isDeleting}
                             >
                               <Download size={15} />
                               <span>Download &amp; Decrypt</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="dropdown-item"
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                setUpdateTarget(doc);
+                              }}
+                            >
+                              <FileUp size={15} />
+                              <span>Update / Replace</span>
                             </button>
                             <button
                               type="button"

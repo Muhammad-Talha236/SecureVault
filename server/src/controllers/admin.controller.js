@@ -4,6 +4,7 @@ import Document from "../models/document.model.js";
 import DocumentPermission from "../models/documentPermission.model.js";
 import { logAuditEvent } from "../utils/audit.utils.js";
 import { AppError } from "../middleware/error.middleware.js";
+import { resolveStoredPermissions } from "../services/sharing.service.js";
 
 /**
  * Format bytes into human-readable strings (e.g. 2.4 MB)
@@ -292,23 +293,27 @@ export const getDocumentPermissions = async (req, res) => {
     .sort({ createdAt: -1 })
     .lean();
 
-  const formattedPermissions = permissions.map((p) => ({
-    id: p._id,
-    user: {
-      id: p.user?._id,
-      name: p.user?.name || "Unknown User",
-      email: p.user?.email || "—",
-    },
-    grantedBy: {
-      id: p.grantedBy?._id,
-      name: p.grantedBy?.name || "System",
-      email: p.grantedBy?.email || "—",
-    },
-    permission: p.permission,
-    status: p.status,
-    expiresAt: p.expiresAt,
-    createdAt: p.createdAt,
-  }));
+  const formattedPermissions = permissions.map((p) => {
+    const resolved = resolveStoredPermissions(p);
+    return {
+      id: p._id,
+      user: {
+        id: p.user?._id,
+        name: p.user?.name || "Unknown User",
+        email: p.user?.email || "—",
+      },
+      grantedBy: {
+        id: p.grantedBy?._id,
+        name: p.grantedBy?.name || "System",
+        email: p.grantedBy?.email || "—",
+      },
+      permissions: resolved,
+      permission: resolved.join(", "),
+      status: p.status,
+      expiresAt: p.expiresAt,
+      createdAt: p.createdAt,
+    };
+  });
 
   return res.status(200).json({
     success: true,

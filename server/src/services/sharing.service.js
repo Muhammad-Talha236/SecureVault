@@ -1,11 +1,48 @@
 import mongoose from "mongoose";
 import Document from "../models/document.model.js";
-import DocumentPermission from "../models/documentPermission.model.js";
+import DocumentPermission, { DOCUMENT_PERMISSIONS } from "../models/documentPermission.model.js";
 import User from "../models/user.model.js";
 import { AppError } from "../middleware/error.middleware.js";
 import { logAuditEvent, getRequestAuditContext } from "../utils/audit.utils.js";
 
-const validPermissions = new Set(["VIEWER", "EDITOR"]);
+const validPermissions = new Set(DOCUMENT_PERMISSIONS);
+
+/**
+ * Resolves effective permissions for both new granular records and legacy VIEWER/EDITOR records.
+ * Legacy mapping preserves original capabilities without granting extra permissions:
+ * - VIEWER -> ["READ", "DOWNLOAD"]
+ * - EDITOR -> ["READ", "UPDATE"]
+ */
+export const resolveStoredPermissions = (grant) => {
+  if (!grant) return [];
+  if (Array.isArray(grant.permissions) && grant.permissions.length > 0) {
+    return DOCUMENT_PERMISSIONS.filter((p) => grant.permissions.includes(p));
+  }
+  if (grant.permission === "VIEWER") return ["READ", "DOWNLOAD"];
+  if (grant.permission === "EDITOR") return ["READ", "UPDATE"];
+  return [];
+};
+
+/**
+ * Validates and normalizes an array of independent permissions (READ, DOWNLOAD, UPDATE).
+ * Never auto-enables one permission when another is selected.
+ */
+export const normalizePermissionsInput = (input) => {
+  if (!Array.isArray(input)) {
+    throw new AppError("Permissions must be provided as an array of READ, DOWNLOAD, or UPDATE.", 400);
+  }
+  const unique = [];
+  for (const item of input) {
+    if (typeof item !== "string" || !validPermissions.has(item)) {
+      throw new AppError("Invalid permission. Allowed values are READ, DOWNLOAD, and UPDATE.", 400);
+    }
+    if (!unique.includes(item)) unique.push(item);
+  }
+  if (unique.length === 0) {
+    throw new AppError("Select at least one permission (READ, DOWNLOAD, or UPDATE).", 400);
+  }
+  return DOCUMENT_PERMISSIONS.filter((p) => unique.includes(p));
+};
 
 export const validateExpiration = (expiresAt, { allowNull = true } = {}) => {
   if (expiresAt === undefined) return undefined;
@@ -22,7 +59,7 @@ export const validateExpiration = (expiresAt, { allowNull = true } = {}) => {
   return date;
 };
 
-export const shareDocument = async (documentId, actorId, recipientEmail, permission, expiresAt, req) => {
+export const shareDocument = async (documentId, actorId, recipientEmail, permissionsInput, expiresAt, req) => {
   if (!mongoose.Types.ObjectId.isValid(documentId)) throw new AppError("Invalid document identifier.", 400);
   const doc = await Document.findOne({ _id: documentId, status: "ACTIVE" });
   if (!doc) throw new AppError("Document not found.", 404);
@@ -30,11 +67,12 @@ export const shareDocument = async (documentId, actorId, recipientEmail, permiss
     await logAuditEvent({
       actor: actorId, action: "ACCESS_DENIED", resourceType: "DOCUMENT", resourceId: documentId,
       outcome: "DENIED", ...getRequestAuditContext(req),
-      metadata: { reason: "Only the document owner can manage sharing", recipientEmail, attemptedPermission: permission },
+      metadata: { reason: "Only the document owner can manage sharing", recipientEmail, attemptedPermissions: permissionsInput },
     });
     throw new AppError("Access denied. Only the document owner can manage sharing.", 403);
   }
-  if (!validPermissions.has(permission)) throw new AppError("Permission must be VIEWER or EDITOR.", 400);
+
+  const normalizedPermissions = normalizePermissionsInput(permissionsInput);
   const normalizedEmail = typeof recipientEmail === "string" ? recipientEmail.trim().toLowerCase() : "";
   if (!normalizedEmail) throw new AppError("Recipient email is required.", 400);
   const recipient = await User.findOne({ email: normalizedEmail });
@@ -45,8 +83,9 @@ export const shareDocument = async (documentId, actorId, recipientEmail, permiss
   const existing = await DocumentPermission.findOne({ document: doc._id, user: recipient._id });
   let grant;
   if (existing) {
-    const previousPermission = existing.permission;
-    existing.permission = permission;
+    const previousPermissions = resolveStoredPermissions(existing);
+    existing.permissions = normalizedPermissions;
+    existing.permission = undefined;
     existing.status = "ACTIVE";
     existing.grantedBy = actorId;
     existing.expiresAt = expiration === undefined ? null : expiration;
@@ -57,18 +96,18 @@ export const shareDocument = async (documentId, actorId, recipientEmail, permiss
     await logAuditEvent({
       actor: actorId, action: "DOCUMENT_SHARE", resourceType: "DOCUMENT", resourceId: doc._id,
       outcome: "SUCCESS", ...getRequestAuditContext(req),
-      metadata: { recipientId: recipient._id, recipientEmail: recipient.email, previousPermission, permission, expiresAt: grant.expiresAt, reactivated: true },
+      metadata: { recipientId: recipient._id, recipientEmail: recipient.email, previousPermissions, permissions: normalizedPermissions, expiresAt: grant.expiresAt, reactivated: true },
     });
     await logAuditEvent({
       actor: actorId, action: "PERMISSION_UPDATE", resourceType: "DOCUMENT", resourceId: doc._id,
       outcome: "SUCCESS", ...getRequestAuditContext(req),
-      metadata: { recipientId: recipient._id, recipientEmail: recipient.email, previousPermission, permission, expiresAt: grant.expiresAt },
+      metadata: { recipientId: recipient._id, recipientEmail: recipient.email, previousPermissions, permissions: normalizedPermissions, expiresAt: grant.expiresAt },
     });
   } else {
     try {
       grant = await DocumentPermission.create({
         document: doc._id, user: recipient._id, grantedBy: actorId,
-        permission, status: "ACTIVE", expiresAt: expiration ?? null,
+        permissions: normalizedPermissions, status: "ACTIVE", expiresAt: expiration ?? null,
       });
     } catch (error) {
       if (error?.code === 11000) {
@@ -79,14 +118,17 @@ export const shareDocument = async (documentId, actorId, recipientEmail, permiss
     await logAuditEvent({
       actor: actorId, action: "DOCUMENT_SHARE", resourceType: "DOCUMENT", resourceId: doc._id,
       outcome: "SUCCESS", ...getRequestAuditContext(req),
-      metadata: { recipientId: recipient._id, recipientEmail: recipient.email, permission, expiresAt: grant.expiresAt },
+      metadata: { recipientId: recipient._id, recipientEmail: recipient.email, permissions: normalizedPermissions, expiresAt: grant.expiresAt },
     });
   }
 
   return {
-    id: grant._id, documentId: doc._id,
+    id: grant._id,
+    documentId: doc._id,
     recipient: { name: recipient.name, email: recipient.email },
-    permission: grant.permission, status: "ACTIVE", expiresAt: grant.expiresAt,
+    permissions: normalizedPermissions,
+    status: "ACTIVE",
+    expiresAt: grant.expiresAt,
   };
 };
 
@@ -100,7 +142,7 @@ export const getDocumentCollaborators = async (documentId, actorId) => {
   return grants.filter((grant) => grant.user).map((grant) => ({
     id: grant._id,
     user: { id: grant.user._id, name: grant.user.name, email: grant.user.email },
-    permission: grant.permission,
+    permissions: resolveStoredPermissions(grant),
     status: grant.status === "REVOKED" ? "REVOKED" : (grant.expiresAt && grant.expiresAt.getTime() <= now ? "EXPIRED" : "ACTIVE"),
     expiresAt: grant.expiresAt,
   }));
@@ -117,22 +159,44 @@ export const updatePermission = async (documentId, permissionId, actorId, update
   if (!grant) throw new AppError("Permission record not found for this document.", 404);
   if (grant.status === "REVOKED") throw new AppError("Revoked permissions cannot be modified. Share the document again.", 409);
 
-  if (updates.permission !== undefined && !validPermissions.has(updates.permission)) {
-    throw new AppError("Permission must be VIEWER or EDITOR.", 400);
+  if (updates.permissions === undefined && updates.expiresAt === undefined) {
+    throw new AppError("No permission changes supplied.", 400);
   }
-  if (updates.permission === undefined && updates.expiresAt === undefined) throw new AppError("No permission changes supplied.", 400);
-  const previousPermission = grant.permission;
+
+  const previousPermissions = resolveStoredPermissions(grant);
   const previousExpiresAt = grant.expiresAt;
-  if (updates.permission !== undefined) grant.permission = updates.permission;
+
+  if (updates.permissions !== undefined) {
+    grant.permissions = normalizePermissionsInput(updates.permissions);
+    grant.permission = undefined;
+  } else if (!grant.permissions || grant.permissions.length === 0) {
+    grant.permissions = previousPermissions;
+    grant.permission = undefined;
+  }
+
   if (updates.expiresAt !== undefined) grant.expiresAt = validateExpiration(updates.expiresAt);
   await grant.save();
+
+  const updatedPermissions = resolveStoredPermissions(grant);
   await logAuditEvent({
     actor: actorId, action: "PERMISSION_UPDATE", resourceType: "DOCUMENT", resourceId: doc._id,
     outcome: "SUCCESS", ...getRequestAuditContext(req),
-    metadata: { permissionId: grant._id, recipientId: grant.user?._id, recipientEmail: grant.user?.email,
-      previousPermission, permission: grant.permission, previousExpiresAt, expiresAt: grant.expiresAt },
+    metadata: {
+      permissionId: grant._id,
+      recipientId: grant.user?._id,
+      recipientEmail: grant.user?.email,
+      previousPermissions,
+      permissions: updatedPermissions,
+      previousExpiresAt,
+      expiresAt: grant.expiresAt,
+    },
   });
-  return grant;
+  return {
+    _id: grant._id,
+    permissions: updatedPermissions,
+    status: grant.status,
+    expiresAt: grant.expiresAt,
+  };
 };
 
 export const revokePermission = async (documentId, permissionId, actorId, req) => {
@@ -174,31 +238,34 @@ export const getSharedWithMe = async (userId) => {
       sizeBytes: grant.document.sizeBytes,
       mimeType: grant.document.mimeType,
       owner: { name: grant.document.owner.name, email: grant.document.owner.email },
-      myPermission: grant.permission,
+      permissions: resolveStoredPermissions(grant),
       status: "ACTIVE",
       expiresAt: grant.expiresAt,
     }));
 };
 
-export const verifyUserAccess = async (documentId, userId, requiredLevel = "VIEWER") => {
+export const verifyUserAccess = async (documentId, userId, requiredPermission = "READ") => {
   if (!mongoose.Types.ObjectId.isValid(documentId) || !mongoose.Types.ObjectId.isValid(userId)) {
-    return { authorized: false, reason: "INVALID_REFERENCE", permission: null };
+    return { authorized: false, reason: "INVALID_REFERENCE", permissions: [] };
   }
-  if (!["VIEWER", "EDITOR"].includes(requiredLevel)) {
-    return { authorized: false, reason: "INVALID_REQUIRED_LEVEL", permission: null };
+  if (!validPermissions.has(requiredPermission)) {
+    return { authorized: false, reason: "INVALID_REQUIRED_LEVEL", permissions: [] };
   }
   const doc = await Document.findById(documentId).select("_id owner status");
-  if (!doc || doc.status === "DELETED") return { authorized: false, reason: "DOCUMENT_NOT_FOUND", permission: null };
-  if (doc.owner.toString() === userId.toString()) return { authorized: true, reason: "OWNER", permission: "OWNER" };
+  if (!doc || doc.status === "DELETED") return { authorized: false, reason: "DOCUMENT_NOT_FOUND", permissions: [] };
+  if (doc.owner.toString() === userId.toString()) {
+    return { authorized: true, reason: "OWNER", permission: "OWNER", permissions: [...DOCUMENT_PERMISSIONS] };
+  }
 
-  const grant = await DocumentPermission.findOne({ document: doc._id, user: userId, status: "ACTIVE" });
-  if (!grant) return { authorized: false, reason: "NO_PERMISSION", permission: null };
-  if (grant.status === "REVOKED") return { authorized: false, reason: "PERMISSION_REVOKED", permission: grant.permission };
+  const grant = await DocumentPermission.findOne({ document: doc._id, user: userId });
+  if (!grant) return { authorized: false, reason: "NO_PERMISSION", permissions: [] };
+  const effectivePermissions = resolveStoredPermissions(grant);
+  if (grant.status === "REVOKED") return { authorized: false, reason: "PERMISSION_REVOKED", permissions: effectivePermissions };
   if (grant.expiresAt && grant.expiresAt.getTime() <= Date.now()) {
-    return { authorized: false, reason: "PERMISSION_EXPIRED", permission: grant.permission };
+    return { authorized: false, reason: "PERMISSION_EXPIRED", permissions: effectivePermissions };
   }
-  if (requiredLevel === "EDITOR" && grant.permission !== "EDITOR") {
-    return { authorized: false, reason: "INSUFFICIENT_PRIVILEGE", permission: grant.permission };
+  if (!effectivePermissions.includes(requiredPermission)) {
+    return { authorized: false, reason: "INSUFFICIENT_PRIVILEGE", permissions: effectivePermissions };
   }
-  return { authorized: true, reason: "PERMISSION", permission: grant.permission };
+  return { authorized: true, reason: "PERMISSION", permission: effectivePermissions.join(","), permissions: effectivePermissions };
 };

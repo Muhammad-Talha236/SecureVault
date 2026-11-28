@@ -8,6 +8,7 @@ import User from "../models/user.model.js";
 import { encryptBuffer, decryptBuffer, computeSha256 } from "../utils/encryption.utils.js";
 import { supabase, SUPABASE_BUCKET } from "../config/supabase.js";
 import { logAuditEvent } from "../utils/audit.utils.js";
+import { sanitizeAuditMetadata } from "../services/audit.service.js";
 import { AppError } from "../middleware/error.middleware.js";
 import { verifyUserAccess } from "../services/sharing.service.js";
 
@@ -241,6 +242,8 @@ export const getDashboardData = async (req, res) => {
         title = "Failed sign-in attempt";
       } else if (log.action === "DOCUMENT_DOWNLOAD") {
         title = `Downloaded ${log.metadata?.originalName || "document"}`;
+      } else if (log.action === "DOCUMENT_UPDATE") {
+        title = `Updated ${log.metadata?.originalName || "document"}`;
       } else if (log.action === "DOCUMENT_DELETE") {
         title = `Deleted ${log.metadata?.originalName || "document"}`;
       } else if (log.action === "ACCESS_DENIED") {
@@ -293,13 +296,21 @@ export const getDashboardData = async (req, res) => {
   }
 
   // Standard User metrics: User documents, shared files count, user storage
-  const [sharedFilesCount, rawUserLogs] = await Promise.all([
-    DocumentPermission.countDocuments({ user: userId, status: "ACTIVE" }),
+  const now = new Date();
+  const [activeGrants, rawUserLogs] = await Promise.all([
+    DocumentPermission.find({
+      user: userId,
+      status: "ACTIVE",
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+    })
+      .populate({ path: "document", select: "status" })
+      .lean(),
     AuditLog.find({ actor: userId })
       .sort({ createdAt: -1 })
       .limit(6)
       .lean(),
   ]);
+  const sharedFilesCount = activeGrants.filter((g) => g.document && g.document.status === "ACTIVE").length;
 
   const formattedActivities = rawUserLogs.map((log) => {
     let title = log.action;
@@ -309,6 +320,8 @@ export const getDashboardData = async (req, res) => {
       title = "Signed in securely";
     } else if (log.action === "DOCUMENT_DOWNLOAD") {
       title = `Downloaded ${log.metadata?.originalName || "document"}`;
+    } else if (log.action === "DOCUMENT_UPDATE") {
+      title = `Updated ${log.metadata?.originalName || "document"}`;
     } else if (log.action === "DOCUMENT_DELETE") {
       title = `Deleted ${log.metadata?.originalName || "document"}`;
     }
@@ -332,6 +345,52 @@ export const getDashboardData = async (req, res) => {
     },
     recentFiles: formattedRecentFiles,
     activities: formattedActivities,
+  });
+};
+
+/**
+ * Retrieves paginated audit activity strictly scoped to the authenticated user.
+ *
+ * GET /api/documents/activity
+ */
+export const getMyActivity = async (req, res) => {
+  const userId = req.user._id;
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
+  const skip = (page - 1) * limit;
+
+  const filter = { actor: userId };
+  if (req.query.action && typeof req.query.action === "string" && req.query.action.trim()) {
+    filter.action = req.query.action.trim();
+  }
+
+  const [totalRecords, logs] = await Promise.all([
+    AuditLog.countDocuments(filter),
+    AuditLog.find(filter)
+      .sort({ createdAt: -1, _id: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+  ]);
+
+  return res.status(200).json({
+    success: true,
+    pagination: {
+      totalRecords,
+      currentPage: page,
+      totalPages: Math.ceil(totalRecords / limit) || 1,
+      limit,
+    },
+    activities: logs.map((entry) => ({
+      id: String(entry._id),
+      action: entry.action,
+      resourceType: entry.resourceType,
+      resourceId: entry.resourceId,
+      outcome: entry.outcome,
+      ipAddress: entry.ipAddress,
+      metadata: sanitizeAuditMetadata(entry.metadata),
+      createdAt: entry.createdAt,
+    })),
   });
 };
 
@@ -363,18 +422,18 @@ const sanitizeDownloadFilename = (originalName) => {
  * @param {string|mongoose.Types.ObjectId} userId - Authenticated user's ObjectId.
  * @returns {Promise<{ authorized: boolean, reason?: string, role?: string }>}
  */
-export const checkDocumentAccess = async (document, userId) => {
-  const result = await verifyUserAccess(document?._id, userId, "VIEWER");
+export const checkDocumentAccess = async (document, userId, requiredPermission = "DOWNLOAD") => {
+  const result = await verifyUserAccess(document?._id, userId, requiredPermission);
   if (!result.authorized) {
     const reason =
       result.reason === "PERMISSION_EXPIRED"
         ? "Access grant has expired"
         : result.reason === "PERMISSION_REVOKED"
           ? "Access denied: permission revoked"
-          : "Access denied. You do not have permission to download this document.";
+          : `Access denied. ${requiredPermission} permission is required for this document.`;
     return { authorized: false, reason };
   }
-  return { authorized: true, role: result.permission };
+  return { authorized: true, role: result.permission, permissions: result.permissions };
 };
 
 /**
@@ -473,6 +532,195 @@ export const getDocuments = async (req, res) => {
   });
 };
 
+const PREVIEW_MIME_TYPES = new Set([
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+  "text/plain",
+  "text/csv",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-excel",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "application/zip",
+  "application/x-zip-compressed",
+]);
+
+/**
+ * Securely streams decrypted document content for in-app preview.
+ * - Requires owner or active READ permission.
+ * - Verifies AES-256-GCM auth tag and SHA-256 integrity hash.
+ * - Only allows supported preview formats (PDF, PNG, JPG, TXT); returns 415 for others.
+ * - Sets inline Content-Disposition and X-Content-Type-Options: nosniff.
+ *
+ * GET /api/documents/:id/preview
+ */
+export const previewDocument = async (req, res) => {
+  const { id } = req.params;
+  const userId = req.user._id;
+
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new AppError("Invalid document identifier format.", 400);
+  }
+
+  const document = await Document.findById(id);
+  if (!document || document.status === "DELETED") {
+    throw new AppError("Document not found or has been deleted.", 404);
+  }
+
+  // Enforce READ permission strictly on the backend
+  const accessResult = await checkDocumentAccess(document, userId, "READ");
+  if (!accessResult.authorized) {
+    await logAuditEvent({
+      actor: userId,
+      action: "DOCUMENT_VIEW",
+      resourceType: "DOCUMENT",
+      resourceId: document._id,
+      outcome: "DENIED",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      metadata: {
+        documentId: document._id,
+        reason: accessResult.reason || "Unauthorized preview attempt",
+      },
+    });
+    if (accessResult.reason === "Access grant has expired") {
+      await logAuditEvent({
+        actor: userId,
+        action: "ACCESS_DENIED",
+        resourceType: "DOCUMENT",
+        resourceId: document._id,
+        outcome: "DENIED",
+        ipAddress: req.ip,
+        userAgent: req.headers["user-agent"],
+        metadata: {
+          documentId: document._id,
+          reason: "Access grant has expired",
+          accessCheck: "PERMISSION_EXPIRATION",
+        },
+      });
+    }
+    throw new AppError(
+      accessResult.reason || "Access denied. READ permission is required to preview this document.",
+      403
+    );
+  }
+
+  // Reject unsupported preview formats cleanly without downloading or leaking
+  const mime = (document.mimeType || "").toLowerCase();
+  if (!PREVIEW_MIME_TYPES.has(mime)) {
+    return res.status(415).json({
+      success: false,
+      unsupportedPreview: true,
+      mimeType: document.mimeType,
+      originalName: document.originalName,
+      message: `In-app preview is not available for "${document.mimeType}" files. Supported preview formats: PDF, PNG, JPG, TXT, CSV, DOCX, XLSX, PPTX, and ZIP.`,
+    });
+  }
+
+  // Retrieve encrypted ciphertext from private Supabase bucket
+  const { data: storageBlob, error: downloadError } = await supabase.storage
+    .from(SUPABASE_BUCKET)
+    .download(document.storageKey);
+
+  if (downloadError || !storageBlob) {
+    await logAuditEvent({
+      actor: userId,
+      action: "DOCUMENT_VIEW",
+      resourceType: "DOCUMENT",
+      resourceId: document._id,
+      outcome: "FAILURE",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      metadata: { reason: `Storage object retrieval failed: ${downloadError?.message || "Object not found"}` },
+    });
+    throw new AppError("Encrypted document file could not be retrieved from storage.", 502);
+  }
+
+  const ciphertextBuffer = Buffer.from(await storageBlob.arrayBuffer());
+
+  // Decrypt with AES-256-GCM
+  let decryptedBuffer;
+  try {
+    decryptedBuffer = decryptBuffer(ciphertextBuffer, {
+      iv: document.encryption.iv,
+      authTag: document.encryption.authTag,
+      algorithm: document.encryption.algorithm,
+      keyVersion: document.encryption.keyVersion,
+    });
+  } catch (_decErr) {
+    await logAuditEvent({
+      actor: userId,
+      action: "INTEGRITY_CHECK",
+      resourceType: "DOCUMENT",
+      resourceId: document._id,
+      outcome: "FAILURE",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      metadata: { check: "AES-256-GCM authentication tag (preview)" },
+    });
+    throw new AppError("Document decryption failed: Authentication tag verification failed.", 500);
+  }
+
+  // Verify SHA-256 integrity
+  const computedHash = computeSha256(decryptedBuffer);
+  if (computedHash !== document.integrity.hash) {
+    await logAuditEvent({
+      actor: userId,
+      action: "INTEGRITY_CHECK",
+      resourceType: "DOCUMENT",
+      resourceId: document._id,
+      outcome: "FAILURE",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      metadata: { check: "SHA-256 document integrity (preview)" },
+    });
+    throw new AppError("Cryptographic integrity verification failed.", 500);
+  }
+
+  await logAuditEvent({
+    actor: userId,
+    action: "INTEGRITY_CHECK",
+    resourceType: "DOCUMENT",
+    resourceId: document._id,
+    outcome: "SUCCESS",
+    ipAddress: req.ip,
+    userAgent: req.headers["user-agent"],
+    metadata: { checks: ["AES-256-GCM authentication tag", "SHA-256 document integrity"], mode: "preview" },
+  });
+
+  await logAuditEvent({
+    actor: userId,
+    action: "DOCUMENT_VIEW",
+    resourceType: "DOCUMENT",
+    resourceId: document._id,
+    outcome: "SUCCESS",
+    ipAddress: req.ip,
+    userAgent: req.headers["user-agent"],
+    metadata: {
+      originalName: document.originalName,
+      mimeType: document.mimeType,
+      accessRole: accessResult.role || "OWNER",
+    },
+  });
+
+  const safeFilename = sanitizeDownloadFilename(document.originalName);
+  const encodedFilename = encodeURIComponent(safeFilename);
+
+  res.setHeader("Content-Type", mime === "text/plain" ? "text/plain; charset=utf-8" : mime);
+  res.setHeader(
+    "Content-Disposition",
+    `inline; filename="${safeFilename}"; filename*=UTF-8''${encodedFilename}`
+  );
+  res.setHeader("Content-Length", decryptedBuffer.length);
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+
+  return res.status(200).send(decryptedBuffer);
+};
+
 /**
  * Securely downloads and decrypts an encrypted document attachment.
  * - Authenticates every download request.
@@ -499,8 +747,8 @@ export const downloadDocument = async (req, res) => {
     throw new AppError("Document not found or has been deleted.", 404);
   }
 
-  // 3. Authorization check (Owner or active VIEWER/EDITOR DocumentPermission)
-  const accessResult = await checkDocumentAccess(document, userId);
+  // 3. Authorization check (Owner or active DOWNLOAD DocumentPermission)
+  const accessResult = await checkDocumentAccess(document, userId, "DOWNLOAD");
   if (!accessResult.authorized) {
     // Record audit event for unauthorized download attempt
     await logAuditEvent({
@@ -810,4 +1058,222 @@ export const deleteDocument = async (req, res) => {
     message: "Document and encrypted storage object deleted successfully.",
     documentId: document._id,
   });
+};
+
+/**
+ * Middleware: verifies the authenticated user is the document owner or an active EDITOR
+ * before buffering any replacement file upload.
+ */
+export const authorizeDocumentEditor = async (req, _res, next) => {
+  const { id } = req.params;
+  const userId = req.user._id;
+
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new AppError("Invalid document identifier format.", 400);
+  }
+
+  const document = await Document.findById(id);
+  if (!document || document.status === "DELETED") {
+    throw new AppError("Document not found or has been deleted.", 404);
+  }
+
+  const accessResult = await verifyUserAccess(document._id, userId, "UPDATE");
+  if (!accessResult.authorized) {
+    const reasonMap = {
+      PERMISSION_REVOKED: "Access denied: permission revoked.",
+      PERMISSION_EXPIRED: "Access grant has expired.",
+      INSUFFICIENT_PRIVILEGE: "Access denied. UPDATE permission is required to update this document.",
+    };
+    const message =
+      reasonMap[accessResult.reason] ||
+      "Access denied. You do not have permission to update this document.";
+
+    await logAuditEvent({
+      actor: userId,
+      action: "DOCUMENT_UPDATE",
+      resourceType: "DOCUMENT",
+      resourceId: document._id,
+      outcome: "DENIED",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      metadata: {
+        documentId: document._id,
+        reason: accessResult.reason || "Unauthorized update attempt",
+      },
+    });
+    await logAuditEvent({
+      actor: userId,
+      action: "ACCESS_DENIED",
+      resourceType: "DOCUMENT",
+      resourceId: document._id,
+      outcome: "DENIED",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      metadata: {
+        documentId: document._id,
+        reason: message,
+        requiredLevel: "UPDATE",
+      },
+    });
+
+    throw new AppError(message, 403);
+  }
+
+  req.targetDocument = document;
+  req.editorAccessRole = accessResult.permission;
+  next();
+};
+
+/**
+ * Replaces an existing encrypted document with a new version:
+ * - Requires OWNER or active EDITOR permission (checked prior to upload).
+ * - Encrypts new content with AES-256-GCM and a fresh IV.
+ * - Stores ciphertext at a new storageKey before updating MongoDB (with optimistic concurrency).
+ * - Removes old ciphertext only after DB update succeeds.
+ * - Preserves original owner and document identity.
+ * - Records DOCUMENT_UPDATE audit event.
+ *
+ * PUT /api/documents/:id
+ */
+export const updateDocument = async (req, res, next) => {
+  const file = req.file;
+  if (!file) {
+    throw new AppError("No replacement file uploaded. Please select a document.", 400);
+  }
+
+  const userId = req.user._id;
+  const existingDoc = req.targetDocument || (await Document.findById(req.params.id));
+  if (!existingDoc || existingDoc.status === "DELETED") {
+    throw new AppError("Document not found or has been deleted.", 404);
+  }
+
+  const oldStorageKey = existingDoc.storageKey;
+  let newStorageKey = null;
+
+  try {
+    // 1. Compute SHA-256 integrity hash and encrypt replacement buffer with fresh IV
+    const integrityHash = computeSha256(file.buffer);
+    const encryptionResult = encryptBuffer(file.buffer);
+
+    // 2. Upload replacement ciphertext under a new storageKey under original owner's namespace
+    newStorageKey = `${existingDoc.owner}/${crypto.randomUUID()}.enc`;
+    const { error: uploadError } = await supabase.storage
+      .from(SUPABASE_BUCKET)
+      .upload(newStorageKey, encryptionResult.ciphertext, {
+        contentType: "application/octet-stream",
+        upsert: false,
+      });
+
+    if (uploadError) {
+      throw new AppError(`Failed to store encrypted replacement document: ${uploadError.message}`, 502);
+    }
+
+    // 3. Atomic update with optimistic concurrency (__v) preserving owner and document identity
+    let updatedDoc;
+    try {
+      updatedDoc = await Document.findOneAndUpdate(
+        {
+          _id: existingDoc._id,
+          status: "ACTIVE",
+          __v: existingDoc.__v,
+        },
+        {
+          $set: {
+            originalName: file.originalname.trim(),
+            storageKey: newStorageKey,
+            mimeType: file.mimetype.toLowerCase(),
+            sizeBytes: file.size,
+            encryption: {
+              algorithm: encryptionResult.algorithm,
+              iv: encryptionResult.iv,
+              authTag: encryptionResult.authTag,
+              keyVersion: encryptionResult.keyVersion,
+            },
+            integrity: {
+              algorithm: "SHA-256",
+              hash: integrityHash,
+            },
+          },
+          $inc: { __v: 1 },
+        },
+        { new: true, runValidators: true }
+      );
+    } catch (mongoErr) {
+      // Roll back newly uploaded ciphertext if DB write fails
+      await supabase.storage.from(SUPABASE_BUCKET).remove([newStorageKey]).catch(() => {});
+      throw mongoErr;
+    }
+
+    if (!updatedDoc) {
+      // Concurrent modification or deletion occurred; roll back new ciphertext and preserve integrity
+      await supabase.storage.from(SUPABASE_BUCKET).remove([newStorageKey]).catch(() => {});
+      throw new AppError(
+        "Document was modified or deleted concurrently by another request. Please refresh and try again.",
+        409
+      );
+    }
+
+    // 4. Clean up old obsolete storage object ONLY after DB update succeeds
+    if (oldStorageKey && oldStorageKey !== newStorageKey) {
+      const { error: removeOldError } = await supabase.storage
+        .from(SUPABASE_BUCKET)
+        .remove([oldStorageKey]);
+      if (removeOldError) {
+        console.error(
+          `[UPDATE_CLEANUP_WARN] Updated doc ${updatedDoc._id} but failed to remove old object "${oldStorageKey}": ${removeOldError.message}`
+        );
+      }
+    }
+
+    // 5. Record DOCUMENT_UPDATE audit event
+    await logAuditEvent({
+      actor: userId,
+      action: "DOCUMENT_UPDATE",
+      resourceType: "DOCUMENT",
+      resourceId: updatedDoc._id,
+      outcome: "SUCCESS",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      metadata: {
+        originalName: updatedDoc.originalName,
+        previousName: existingDoc.originalName,
+        sizeBytes: updatedDoc.sizeBytes,
+        mimeType: updatedDoc.mimeType,
+        keyVersion: encryptionResult.keyVersion,
+        accessRole: req.editorAccessRole || "OWNER",
+      },
+    });
+
+    // 6. Return safe metadata only
+    return res.status(200).json({
+      success: true,
+      message: "Document replaced, encrypted, and updated successfully.",
+      document: {
+        id: updatedDoc._id,
+        originalName: updatedDoc.originalName,
+        mimeType: updatedDoc.mimeType,
+        sizeBytes: updatedDoc.sizeBytes,
+        formattedSize: formatBytes(updatedDoc.sizeBytes),
+        status: updatedDoc.status,
+        createdAt: updatedDoc.createdAt,
+        updatedAt: updatedDoc.updatedAt,
+      },
+    });
+  } catch (err) {
+    await logAuditEvent({
+      actor: userId,
+      action: "DOCUMENT_UPDATE",
+      resourceType: "DOCUMENT",
+      resourceId: existingDoc._id,
+      outcome: "FAILURE",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"],
+      metadata: {
+        originalName: file?.originalname,
+        sizeBytes: file?.size,
+        errorMessage: err.message,
+      },
+    });
+    next(err);
+  }
 };

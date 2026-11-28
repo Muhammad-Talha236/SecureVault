@@ -1,5 +1,7 @@
 import mongoose from "mongoose";
 
+export const DOCUMENT_PERMISSIONS = ["READ", "DOWNLOAD", "UPDATE"];
+
 const documentPermissionSchema = new mongoose.Schema(
   {
     document: {
@@ -17,13 +19,22 @@ const documentPermissionSchema = new mongoose.Schema(
       ref: "User",
       required: [true, "Grantor reference is required"],
     },
+    permissions: {
+      type: [String],
+      enum: {
+        values: DOCUMENT_PERMISSIONS,
+        message: "Permissions must be READ, DOWNLOAD, or UPDATE",
+      },
+      default: undefined,
+    },
+    // Legacy combined field retained only for safe backward compatibility with pre-migration records
     permission: {
       type: String,
       enum: {
         values: ["EDITOR", "VIEWER"],
-        message: "Permission must be either EDITOR or VIEWER",
+        message: "Legacy permission must be either EDITOR or VIEWER",
       },
-      required: [true, "Permission level is required"],
+      required: false,
     },
     status: {
       type: String,

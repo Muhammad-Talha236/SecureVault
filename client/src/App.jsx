@@ -4,11 +4,12 @@ import Dashboard from "./pages/Dashboard.jsx";
 import MyDocuments from "./pages/MyDocuments.jsx";
 import AdminUsers from "./pages/AdminUsers.jsx";
 import AdminDocuments from "./pages/AdminDocuments.jsx";
-import Placeholder from "./pages/Placeholder.jsx";
 import Login from "./pages/Login.jsx";
 import Register from "./pages/Register.jsx";
 import AuditLogs from "./pages/AuditLogs.jsx";
+import SecurityEvents from "./pages/SecurityEvents.jsx";
 import SharedWithMe from "./pages/SharedWithMe.jsx";
+import MyActivity from "./pages/MyActivity.jsx";
 import ProtectedRoute from "./components/ProtectedRoute.jsx";
 import { AuthProvider, useAuth } from "./context/AuthContext.jsx";
 import { ThemeProvider, useTheme } from "./context/ThemeContext.jsx";
@@ -35,10 +36,6 @@ function RootRedirect() {
 function AppRoutes() {
   const { theme, toggleTheme } = useTheme();
 
-  const userPlaceholders = [
-    ["activity", "My Activity"],
-  ];
-
   return (
     <Routes>
       {/* Public Authentication Routes */}
@@ -61,7 +58,7 @@ function AppRoutes() {
 
         {/* Laiba's Modules */}
         <Route path="audit-logs" element={<AuditLogs />} />
-        <Route path="security-events" element={<Placeholder title="Security Events" />} />
+        <Route path="security-events" element={<SecurityEvents />} />
       </Route>
 
       {/* Protected User Workspace */}
@@ -76,9 +73,7 @@ function AppRoutes() {
         <Route index element={<Dashboard audience="User" />} />
         <Route path="my-documents" element={<MyDocuments />} />
         <Route path="shared" element={<SharedWithMe />} />
-        {userPlaceholders.map(([path, title]) => (
-          <Route key={path} path={path} element={<Placeholder title={title} />} />
-        ))}
+        <Route path="activity" element={<MyActivity />} />
       </Route>
 
       {/* Root & Catch-All */}

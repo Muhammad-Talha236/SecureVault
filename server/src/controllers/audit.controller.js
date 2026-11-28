@@ -42,6 +42,15 @@ export const getAuditLogs = async (req, res) => {
   const page = safePage(req.query.page);
   const limit = safeLimit(req.query.limit, 25);
   const filter = {};
+  const andClauses = [];
+  if (req.query.securityOnly === "true") {
+    andClauses.push({
+      $or: [
+        { outcome: { $in: ["DENIED", "FAILURE"] } },
+        { action: { $in: ["LOGIN_FAILURE", "ACCESS_DENIED", "INTEGRITY_CHECK"] } },
+      ],
+    });
+  }
   if (req.query.action) {
     if (!AUDIT_ACTIONS.includes(req.query.action)) throw new AppError("Invalid audit action filter.", 400);
     filter.action = req.query.action;
@@ -71,11 +80,18 @@ export const getAuditLogs = async (req, res) => {
         { email: { $regex: escaped, $options: "i" } },
         { name: { $regex: escaped, $options: "i" } },
       ] }).select("_id").limit(100).lean();
-      filter.$or = [
-        { resourceId: { $regex: escaped, $options: "i" } },
-        ...(matchingUsers.length ? [{ actor: { $in: matchingUsers.map((user) => user._id) } }] : []),
-      ];
+      andClauses.push({
+        $or: [
+          { resourceId: { $regex: escaped, $options: "i" } },
+          ...(matchingUsers.length ? [{ actor: { $in: matchingUsers.map((user) => user._id) } }] : []),
+        ],
+      });
     }
+  }
+  if (andClauses.length === 1) {
+    Object.assign(filter, andClauses[0]);
+  } else if (andClauses.length > 1) {
+    filter.$and = andClauses;
   }
   if (req.query.actor) {
     const actor = String(req.query.actor).trim();

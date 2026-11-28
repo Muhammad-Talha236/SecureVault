@@ -8,9 +8,9 @@
     "start": "node src/server.js",
     "seed:admin": "node src/scripts/seedAdmin.js",
     "verify:storage": "node src/scripts/verifyStorage.js",
-    "test:encryption": "node --test tests/encryption.test.js",
-    "test:upload": "node --test tests/documentUpload.test.js",
-    "test": "node --test tests/*.test.js"
+    "test:encryption": "node --env-file=.env --test tests/encryption.test.js",
+    "test:upload": "node --env-file=.env --test tests/documentUpload.test.js",
+    "test": "node --env-file=.env --test tests/*.test.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",
