@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Search, RefreshCw, ChevronLeft, ChevronRight, X, ShieldAlert, Activity, KeyRound, FileWarning } from "lucide-react";
+import { Search, RefreshCw, ChevronLeft, ChevronRight, X, ShieldAlert, ShieldCheck, Activity, KeyRound, FileWarning } from "lucide-react";
 import { secureFetch } from "../utils/api.js";
 import "./AuditLogs.css";
 
@@ -91,6 +91,8 @@ export default function AuditLogs() {
   const [selected, setSelected] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [chainStatus, setChainStatus] = useState(null);
+  const [verifyingChain, setVerifyingChain] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -151,6 +153,20 @@ export default function AuditLogs() {
     ? Object.entries(selected.metadata).filter(([, v]) => v !== null && v !== undefined && v !== "")
     : [];
 
+  const verifyChain = async () => {
+    setVerifyingChain(true);
+    try {
+      const res = await secureFetch("/api/audit-logs/verify-chain");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || "Could not verify audit hash chain.");
+      setChainStatus(data);
+    } catch (err) {
+      setChainStatus({ verified: false, error: err.message || "Verification failed." });
+    } finally {
+      setVerifyingChain(false);
+    }
+  };
+
   return (
     <section className="audit-page">
       <header className="audit-heading">
@@ -159,10 +175,37 @@ export default function AuditLogs() {
           <h1>Audit Logs</h1>
           <p>Search and review the system’s security activity timeline.</p>
         </div>
-        <button className="audit-refresh" onClick={load} disabled={loading}>
-          <RefreshCw size={16} /> Refresh
-        </button>
+        <div className="audit-header-actions">
+          <button className="audit-refresh" onClick={verifyChain} disabled={verifyingChain}>
+            <ShieldCheck size={16} /> {verifyingChain ? "Verifying..." : "Verify Log Integrity"}
+          </button>
+          <button className="audit-refresh" onClick={load} disabled={loading}>
+            <RefreshCw size={16} /> Refresh
+          </button>
+        </div>
       </header>
+
+      {chainStatus && (
+        <div className={`audit-chain-banner ${chainStatus.verified ? "ok" : "tampered"}`} role="status">
+          <div>
+            <strong>
+              {chainStatus.verified
+                ? "Cryptographic Hash Chain Verified"
+                : "Audit Log Integrity Alert"}
+            </strong>
+            <span>
+              {chainStatus.error
+                ? chainStatus.error
+                : chainStatus.verified
+                  ? `All ${chainStatus.totalChecked} hash-chained audit record(s) are intact (0 tampered${chainStatus.legacyUnchainedCount ? `, ${chainStatus.legacyUnchainedCount} pre-chain legacy record(s)` : ""}).`
+                  : `Tampering detected in ${chainStatus.tamperedCount} record(s): ${chainStatus.tamperedEntries?.map((e) => `${e.action} [${e.id}] (${e.reason})`).join(", ")}`}
+            </span>
+          </div>
+          <button type="button" onClick={() => setChainStatus(null)} aria-label="Dismiss verification status">
+            <X size={16} />
+          </button>
+        </div>
+      )}
 
       <div className="audit-stats">
         <article>

@@ -2,7 +2,7 @@ import mongoose from "mongoose";
 import AuditLog, { AUDIT_ACTIONS } from "../models/auditLog.model.js";
 import User from "../models/user.model.js";
 import { AppError } from "../middleware/error.middleware.js";
-import { sanitizeAuditMetadata } from "../services/audit.service.js";
+import { sanitizeAuditMetadata, verifyAuditChain } from "../services/audit.service.js";
 
 const OUTCOMES = ["SUCCESS", "FAILURE", "DENIED"];
 const safeLimit = (value, fallback = 25) => {
@@ -35,6 +35,8 @@ const formatLog = (entry) => ({
   ipAddress: entry.ipAddress,
   userAgent: entry.userAgent,
   metadata: sanitizeAuditMetadata(entry.metadata),
+  prevHash: entry.prevHash || null,
+  entryHash: entry.entryHash || null,
   createdAt: entry.createdAt,
 });
 
@@ -134,4 +136,9 @@ export const getAuditLogById = async (req, res) => {
   const record = await AuditLog.findById(req.params.id).populate("actor", "name email").lean();
   if (!record) throw new AppError("Audit log not found.", 404);
   res.json({ success: true, log: formatLog(record) });
+};
+
+export const verifyAuditLogChain = async (_req, res) => {
+  const result = await verifyAuditChain();
+  res.json({ success: true, ...result });
 };

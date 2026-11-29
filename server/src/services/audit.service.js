@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import AuditLog, { AUDIT_ACTIONS } from "../models/auditLog.model.js";
 
 const SECRET_KEY = /(password|token|key|secret|auth|hash|jwt|credential|cookie)/i;
@@ -37,8 +38,65 @@ export const sanitizeAuditMetadata = (value, depth = 0) => {
 };
 
 /**
- * Central audit writer. Failures are deliberately swallowed so an audit storage
- * outage does not turn a successful business operation into a failed request.
+ * Recursively canonicalizes values (sorted keys, ISO dates, string ObjectIds)
+ * so SHA-256 hash verification is deterministic across MongoDB round-trips.
+ */
+const canonicalizeValue = (value) => {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (value._bsontype === "ObjectId") return value.toString();
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  if (typeof value === "object") {
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) {
+      if (value[key] !== undefined) {
+        sorted[key] = canonicalizeValue(value[key]);
+      }
+    }
+    return sorted;
+  }
+  return value;
+};
+
+/**
+ * Computes deterministic SHA-256 hash for an audit log entry chained to prevHash.
+ */
+export const computeAuditEntryHash = ({
+  prevHash = "GENESIS",
+  actor = null,
+  action,
+  resourceType,
+  resourceId = null,
+  outcome,
+  ipAddress = null,
+  userAgent = null,
+  metadata = null,
+  createdAt,
+}) => {
+  const payload = JSON.stringify(
+    canonicalizeValue({
+      prevHash: prevHash || "GENESIS",
+      actor: actor ? String(actor) : null,
+      action,
+      resourceType,
+      resourceId: resourceId == null ? null : String(resourceId),
+      outcome,
+      ipAddress: ipAddress || null,
+      userAgent: userAgent || null,
+      metadata: metadata ?? null,
+      createdAt: new Date(createdAt).toISOString(),
+    })
+  );
+  return crypto.createHash("sha256").update(payload).digest("hex");
+};
+
+// Serialize chain writes in-process so concurrent events form a strict sequential chain
+let chainWriteQueue = Promise.resolve();
+
+/**
+ * Central audit writer with cryptographic hash chaining (prevHash -> entryHash).
+ * Failures are deliberately swallowed so an audit storage outage does not turn
+ * a successful business operation into a failed request.
  */
 export const logAuditEvent = async ({
   actor = null,
@@ -53,21 +111,111 @@ export const logAuditEvent = async ({
   if (!AUDIT_ACTIONS.includes(action)) throw new TypeError("Invalid audit action");
   if (!["USER", "DOCUMENT", "SYSTEM"].includes(resourceType)) throw new TypeError("Invalid audit resource type");
   if (!["SUCCESS", "FAILURE", "DENIED"].includes(outcome)) throw new TypeError("Invalid audit outcome");
-  try {
-    return await AuditLog.create({
-      actor: actor || null,
-      action,
-      resourceType,
-      resourceId: resourceId == null ? null : String(resourceId).slice(0, 500),
-      outcome,
-      ipAddress: typeof ipAddress === "string" ? ipAddress.slice(0, 128) : null,
-      userAgent: typeof userAgent === "string" ? userAgent.slice(0, 1000) : null,
-      metadata: sanitizeAuditMetadata(metadata),
+
+  const runWrite = async () => {
+    try {
+      const normalizedResourceId = resourceId == null ? null : String(resourceId).slice(0, 500);
+      const normalizedIp = typeof ipAddress === "string" ? ipAddress.slice(0, 128) : null;
+      const normalizedUa = typeof userAgent === "string" ? userAgent.slice(0, 1000) : null;
+      const sanitizedMetadata = sanitizeAuditMetadata(metadata);
+      const createdAt = new Date();
+
+      const lastChained = await AuditLog.findOne({ entryHash: { $ne: null } })
+        .sort({ createdAt: -1, _id: -1 })
+        .select("entryHash")
+        .lean();
+
+      const prevHash = lastChained?.entryHash || "GENESIS";
+      const entryHash = computeAuditEntryHash({
+        prevHash,
+        actor: actor || null,
+        action,
+        resourceType,
+        resourceId: normalizedResourceId,
+        outcome,
+        ipAddress: normalizedIp,
+        userAgent: normalizedUa,
+        metadata: sanitizedMetadata,
+        createdAt,
+      });
+
+      return await AuditLog.create({
+        actor: actor || null,
+        action,
+        resourceType,
+        resourceId: normalizedResourceId,
+        outcome,
+        ipAddress: normalizedIp,
+        userAgent: normalizedUa,
+        metadata: sanitizedMetadata,
+        prevHash,
+        entryHash,
+        createdAt,
+        updatedAt: createdAt,
+      });
+    } catch (error) {
+      console.error(`[AUDIT_LOG_ERROR] Failed to record audit event: ${sanitizeText(error.message || "unknown error")}`);
+      return null;
+    }
+  };
+
+  const resultPromise = chainWriteQueue.then(runWrite, runWrite);
+  chainWriteQueue = resultPromise.catch(() => {});
+  return resultPromise;
+};
+
+/**
+ * Verifies the cryptographic SHA-256 hash chain across all chained audit records.
+ * Detects direct database modifications, deletions, or reordering.
+ */
+export const verifyAuditChain = async (recordsOverride = null) => {
+  const [legacyUnchainedCount, chainedRecords] = recordsOverride
+    ? [0, recordsOverride]
+    : await Promise.all([
+        AuditLog.countDocuments({ entryHash: null }),
+        AuditLog.find({ entryHash: { $ne: null } })
+          .sort({ createdAt: 1, _id: 1 })
+          .lean(),
+      ]);
+
+  const tamperedEntries = [];
+  let expectedPrevHash = "GENESIS";
+
+  for (const record of chainedRecords) {
+    const linkBroken = record.prevHash !== expectedPrevHash;
+    const recomputedHash = computeAuditEntryHash({
+      prevHash: record.prevHash,
+      actor: record.actor,
+      action: record.action,
+      resourceType: record.resourceType,
+      resourceId: record.resourceId,
+      outcome: record.outcome,
+      ipAddress: record.ipAddress,
+      userAgent: record.userAgent,
+      metadata: record.metadata,
+      createdAt: record.createdAt,
     });
-  } catch (error) {
-    console.error(`[AUDIT_LOG_ERROR] Failed to record audit event: ${sanitizeText(error.message || "unknown error")}`);
-    return null;
+    const hashMismatch = recomputedHash !== record.entryHash;
+
+    if (linkBroken || hashMismatch) {
+      tamperedEntries.push({
+        id: String(record._id),
+        action: record.action,
+        createdAt: record.createdAt,
+        reason: hashMismatch ? "ENTRY_HASH_MISMATCH" : "BROKEN_PREV_HASH_LINK",
+      });
+    }
+
+    expectedPrevHash = record.entryHash;
   }
+
+  return {
+    verified: tamperedEntries.length === 0,
+    totalChecked: chainedRecords.length,
+    legacyUnchainedCount,
+    tamperedCount: tamperedEntries.length,
+    tamperedEntries: tamperedEntries.slice(0, 20),
+  };
 };
 
 export const getRequestAuditContext = (req) => ({

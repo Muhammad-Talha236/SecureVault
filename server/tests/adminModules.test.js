@@ -468,6 +468,19 @@ describe("Talha's Admin Modules Test Suite", () => {
       }
       await assert.rejects(() => AuditLog.updateOne({ _id: log._id }, { outcome: "SUCCESS" }).exec(), /append-only/i);
       await assert.rejects(() => AuditLog.deleteOne({ _id: log._id }).exec(), /append-only/i);
+
+      const userVerifyRes = await fetch(`${baseUrl}/api/audit-logs/verify-chain`, {
+        headers: { Cookie: `accessToken=${standardToken}` },
+      });
+      assert.equal(userVerifyRes.status, 403);
+
+      const adminVerifyRes = await fetch(`${baseUrl}/api/audit-logs/verify-chain`, {
+        headers: { Cookie: `accessToken=${adminToken}` },
+      });
+      assert.equal(adminVerifyRes.status, 200);
+      const adminVerifyData = await adminVerifyRes.json();
+      assert.equal(adminVerifyData.success, true);
+      assert.equal(typeof adminVerifyData.totalChecked, "number");
     });
   });
 });

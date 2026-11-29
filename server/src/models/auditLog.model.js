@@ -67,6 +67,16 @@ const auditLogSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.Mixed,
       default: null,
     },
+    prevHash: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    entryHash: {
+      type: String,
+      default: null,
+      trim: true,
+    },
   },
   {
     timestamps: true,
@@ -79,6 +89,7 @@ auditLogSchema.index({ action: 1 });
 auditLogSchema.index({ resourceId: 1 });
 auditLogSchema.index({ createdAt: -1 });
 auditLogSchema.index({ action: 1, createdAt: -1 });
+auditLogSchema.index({ entryHash: 1 });
 
 // Audit records are immutable through normal Mongoose model operations.
 for (const operation of ["updateOne", "updateMany", "findOneAndUpdate", "replaceOne", "deleteOne", "deleteMany", "findOneAndDelete", "findOneAndReplace"]) {
